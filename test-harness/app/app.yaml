@@ -1,0 +1,30 @@
+command:
+  - uvicorn
+  - backend.main:app
+  - --host
+  - 0.0.0.0
+  - --port
+  - "8000"
+
+env:
+  - name: DATABRICKS_LAKEBASE_PROJECT
+    description: "Lakebase Autoscaling project name"
+    value: "test-harness-db"
+  - name: DATABRICKS_LAKEBASE_DATABASE
+    description: "Lakebase database name"
+    value: "databricks_postgres"
+  - name: DATABRICKS_WAREHOUSE_ID
+    description: "SQL Warehouse ID for queries"
+    value: "3d9b7c44a220d269"
+  - name: DATABRICKS_CATALOG
+    description: "Unity Catalog name"
+    value: "test_harness_catalog"
+  - name: DATABRICKS_GOLD_SCHEMA
+    description: "Gold layer schema name"
+    value: "dev_howard_horowitz_gold"
+  - name: DATABRICKS_SILVER_SCHEMA
+    description: "Silver layer schema name"
+    value: "dev_howard_horowitz_silver"
+  - name: DATABRICKS_FM_ENDPOINT
+    description: "Foundation Model serving endpoint"
+    value: "databricks-claude-sonnet-4-5"
