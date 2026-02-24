@@ -7,17 +7,23 @@ Usage:
     python tests/benchmark_lakebase.py                       # defaults: 50,100,200 connections
     python tests/benchmark_lakebase.py --levels 10,25,50     # custom concurrency levels
     python tests/benchmark_lakebase.py --iterations 50       # more queries per worker
+    python tests/benchmark_lakebase.py --runs 3              # multi-run for statistical rigor
+    python tests/benchmark_lakebase.py --warmup-queries 3    # exclude first N queries from stats
+    python tests/benchmark_lakebase.py --save-baseline       # persist JSON to baselines/
     python tests/benchmark_lakebase.py --no-rich             # plain text output
     python tests/benchmark_lakebase.py --json                # JSON output to stdout
 """
 import argparse
 import json
+import math
 import os
+import socket
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from threading import Lock
 
 import psycopg
@@ -52,6 +58,7 @@ class QueryResult:
     success: bool
     error: str = ""
     timestamp: float = 0.0
+    is_warmup: bool = False
 
 
 @dataclass
@@ -60,6 +67,17 @@ class ConnectionResult:
     latency_ms: float
     success: bool
     error: str = ""
+
+
+@dataclass
+class EndpointConfig:
+    project: str
+    branch: str
+    pg_version: str
+    min_cu: int
+    max_cu: int
+    scale_to_zero: bool
+    endpoint_state: str
 
 
 @dataclass
@@ -74,10 +92,32 @@ class LevelMetrics:
     mean_ms: float = 0.0
     min_ms: float = 0.0
     max_ms: float = 0.0
+    stddev_ms: float = 0.0
     qps: float = 0.0
     total_queries: int = 0
     errors: int = 0
     per_query: dict = field(default_factory=dict)
+
+
+@dataclass
+class AggregatedMetrics:
+    concurrency: int
+    runs: int
+    p50_mean: float = 0.0
+    p50_min: float = 0.0
+    p50_max: float = 0.0
+    p99_mean: float = 0.0
+    p99_min: float = 0.0
+    p99_max: float = 0.0
+    qps_mean: float = 0.0
+    qps_min: float = 0.0
+    qps_max: float = 0.0
+    mean_mean: float = 0.0
+    stddev_mean: float = 0.0
+    errors_total: int = 0
+    conn_avg_ms: float = 0.0
+    conn_failures: int = 0
+    per_run: list = field(default_factory=list)
 
 
 # --- Percentile helper ---
@@ -113,7 +153,6 @@ def resolve_host(hostname):
         pass
 
     # Fallback to Python socket
-    import socket
     try:
         return socket.gethostbyname(hostname)
     except socket.gaierror:
@@ -224,7 +263,7 @@ def build_queries(schema):
 
 # --- Setup ---
 def setup():
-    """Authenticate, resolve DNS, discover schema. Returns (conn_params, queries, warmup_time)."""
+    """Authenticate, resolve DNS, discover schema. Returns (conn_params, queries, warmup_time, endpoint_config)."""
     w = WorkspaceClient()
 
     print("Resolving endpoint...")
@@ -235,6 +274,33 @@ def setup():
     host = endpoint_resp["status"]["hosts"]["host"]
     state = endpoint_resp["status"]["current_state"]
     print(f"  Endpoint: {host} (state: {state})")
+
+    # Extract CU config from endpoint spec
+    spec = endpoint_resp.get("spec", {})
+    min_cu = spec.get("autoscaling_limit_min_cu", 0)
+    max_cu = spec.get("autoscaling_limit_max_cu", 0)
+    scale_to_zero = min_cu == 0
+
+    # Get PG version from project
+    print("Fetching project configuration...")
+    project_resp = w.api_client.do(
+        "GET",
+        f"/api/2.0/postgres/projects/{PROJECT_NAME}",
+    )
+    pg_version = project_resp.get("pg_version", "unknown")
+
+    print(f"  PG version: {pg_version}")
+    print(f"  CU range: {min_cu}-{max_cu} CU")
+
+    endpoint_config = EndpointConfig(
+        project=PROJECT_NAME,
+        branch=BRANCH,
+        pg_version=pg_version,
+        min_cu=min_cu,
+        max_cu=max_cu,
+        scale_to_zero=scale_to_zero,
+        endpoint_state=state,
+    )
 
     # DNS resolution
     print("Resolving DNS...")
@@ -288,7 +354,7 @@ def setup():
     for q in queries:
         print(f"    [{q['category']}] {q['name']}")
 
-    return conn_params, queries, warmup_time
+    return conn_params, queries, warmup_time, endpoint_config
 
 
 # --- Connection creation ---
@@ -331,7 +397,7 @@ def close_connections(connections):
 
 
 # --- Benchmark execution ---
-def run_benchmark_level(connections, queries, iterations):
+def run_benchmark_level(connections, queries, iterations, warmup_queries=0):
     """Run benchmark queries across all connections. Returns list of QueryResult."""
     all_results = []
     lock = Lock()
@@ -353,6 +419,7 @@ def run_benchmark_level(connections, queries, iterations):
                     latency_ms=elapsed,
                     success=True,
                     timestamp=t0,
+                    is_warmup=(i < warmup_queries),
                 ))
             except Exception as e:
                 elapsed = (time.perf_counter() - t0) * 1000
@@ -364,6 +431,7 @@ def run_benchmark_level(connections, queries, iterations):
                     success=False,
                     error=str(e),
                     timestamp=t0,
+                    is_warmup=(i < warmup_queries),
                 ))
         with lock:
             all_results.extend(local_results)
@@ -378,7 +446,7 @@ def run_benchmark_level(connections, queries, iterations):
 
 # --- Metrics computation ---
 def compute_metrics(concurrency, conn_results, conn_time, query_results):
-    """Compute aggregate metrics for a concurrency level."""
+    """Compute aggregate metrics for a concurrency level (excludes warmup queries)."""
     m = LevelMetrics(concurrency=concurrency)
 
     # Connection metrics
@@ -388,11 +456,12 @@ def compute_metrics(concurrency, conn_results, conn_time, query_results):
     if successful_conns:
         m.conn_avg_ms = sum(r.latency_ms for r in successful_conns) / len(successful_conns)
 
-    # Query metrics
-    m.query_results = query_results
-    successful = [r for r in query_results if r.success]
-    m.total_queries = len(query_results)
-    m.errors = sum(1 for r in query_results if not r.success)
+    # Filter out warmup queries
+    measured_results = [r for r in query_results if not r.is_warmup]
+    m.query_results = measured_results
+    successful = [r for r in measured_results if r.success]
+    m.total_queries = len(measured_results)
+    m.errors = sum(1 for r in measured_results if not r.success)
 
     if successful:
         latencies = sorted(r.latency_ms for r in successful)
@@ -402,6 +471,11 @@ def compute_metrics(concurrency, conn_results, conn_time, query_results):
         m.min_ms = latencies[0]
         m.max_ms = latencies[-1]
 
+        # Standard deviation
+        if len(latencies) > 1:
+            variance = sum((l - m.mean_ms) ** 2 for l in latencies) / len(latencies)
+            m.stddev_ms = math.sqrt(variance)
+
         # QPS: total successful queries / wall-clock time of benchmark
         timestamps = [r.timestamp for r in successful]
         wall_time = max(timestamps) - min(timestamps) if len(timestamps) > 1 else 1.0
@@ -410,12 +484,12 @@ def compute_metrics(concurrency, conn_results, conn_time, query_results):
         m.qps = len(successful) / wall_time if wall_time > 0 else 0
 
     # Per-query breakdown
-    query_names = sorted(set(r.query_name for r in query_results))
+    query_names = sorted(set(r.query_name for r in measured_results))
     for qn in query_names:
         q_successful = sorted(
             (r.latency_ms for r in successful if r.query_name == qn)
         )
-        cat = next((r.category for r in query_results if r.query_name == qn), "?")
+        cat = next((r.category for r in measured_results if r.query_name == qn), "?")
         if q_successful:
             m.per_query[qn] = {
                 "category": cat,
@@ -427,6 +501,39 @@ def compute_metrics(concurrency, conn_results, conn_time, query_results):
             m.per_query[qn] = {"category": cat, "p50": 0, "p99": 0, "count": 0}
 
     return m
+
+
+# --- Multi-run aggregation ---
+def aggregate_runs(run_metrics_list):
+    """Aggregate multiple LevelMetrics into an AggregatedMetrics."""
+    first = run_metrics_list[0]
+    n = len(run_metrics_list)
+
+    p50s = [m.p50_ms for m in run_metrics_list]
+    p99s = [m.p99_ms for m in run_metrics_list]
+    qpss = [m.qps for m in run_metrics_list]
+    means = [m.mean_ms for m in run_metrics_list]
+    stddevs = [m.stddev_ms for m in run_metrics_list]
+
+    return AggregatedMetrics(
+        concurrency=first.concurrency,
+        runs=n,
+        p50_mean=sum(p50s) / n,
+        p50_min=min(p50s),
+        p50_max=max(p50s),
+        p99_mean=sum(p99s) / n,
+        p99_min=min(p99s),
+        p99_max=max(p99s),
+        qps_mean=sum(qpss) / n,
+        qps_min=min(qpss),
+        qps_max=max(qpss),
+        mean_mean=sum(means) / n,
+        stddev_mean=sum(stddevs) / n,
+        errors_total=sum(m.errors for m in run_metrics_list),
+        conn_avg_ms=sum(m.conn_avg_ms for m in run_metrics_list) / n,
+        conn_failures=sum(m.conn_failures for m in run_metrics_list),
+        per_run=run_metrics_list,
+    )
 
 
 # --- Histogram buckets ---
@@ -449,20 +556,51 @@ def latency_histogram(query_results, buckets=None):
     return hist
 
 
+# --- Baseline persistence ---
+def save_baseline(report_dict):
+    """Save JSON report to baselines/ directory. Returns the file path."""
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    baselines_dir = os.path.join(project_root, "baselines")
+    os.makedirs(baselines_dir, exist_ok=True)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"baseline_{ts}.json"
+    filepath = os.path.join(baselines_dir, filename)
+
+    with open(filepath, "w") as f:
+        json.dump(report_dict, f, indent=2)
+        f.write("\n")
+
+    return filepath
+
+
 # --- Rich report ---
-def print_rich_report(all_metrics, warmup_time, levels):
+def print_rich_report(all_metrics, warmup_time, levels, endpoint_config=None):
     """Print a rich formatted report."""
     console = Console()
+    is_aggregated = all_metrics and isinstance(all_metrics[0], AggregatedMetrics)
 
     # Header
     header = Text()
     header.append("Lakebase Autoscale Benchmark Report\n", style="bold")
     header.append(f"Endpoint: {PROJECT_NAME} / {BRANCH}\n")
+    if endpoint_config:
+        header.append(f"PG Version: {endpoint_config.pg_version}  |  ")
+        header.append(f"CU Range: {endpoint_config.min_cu}-{endpoint_config.max_cu}  |  ")
+        header.append(f"State: {endpoint_config.endpoint_state}\n")
     scale_note = " (scale-from-zero detected)" if warmup_time > 2.0 else ""
     header.append(f"Warm-up:  {warmup_time:.1f}s{scale_note}")
     console.print(Panel(header, expand=False))
     console.print()
 
+    if is_aggregated:
+        _print_rich_aggregated(console, all_metrics)
+    else:
+        _print_rich_single(console, all_metrics)
+
+
+def _print_rich_single(console, all_metrics):
+    """Rich report for single-run results (LevelMetrics)."""
     # Connection creation table
     console.rule("Connection Creation")
     t = Table()
@@ -487,6 +625,7 @@ def print_rich_report(all_metrics, warmup_time, levels):
     t.add_column("P50 (ms)", justify="right")
     t.add_column("P99 (ms)", justify="right")
     t.add_column("Mean", justify="right")
+    t.add_column("Stddev", justify="right")
     t.add_column("QPS", justify="right")
     t.add_column("Errors", justify="right")
     for m in all_metrics:
@@ -495,6 +634,7 @@ def print_rich_report(all_metrics, warmup_time, levels):
             f"{m.p50_ms:.1f}",
             f"{m.p99_ms:.1f}",
             f"{m.mean_ms:.1f}",
+            f"{m.stddev_ms:.1f}",
             f"{m.qps:,.0f}",
             str(m.errors),
         )
@@ -544,25 +684,97 @@ def print_rich_report(all_metrics, warmup_time, levels):
         console.print()
 
 
+def _print_rich_aggregated(console, all_metrics):
+    """Rich report for multi-run aggregated results (AggregatedMetrics)."""
+    # Connection creation table
+    console.rule(f"Connection Creation (aggregated across runs)")
+    t = Table()
+    t.add_column("Concurrency", justify="right")
+    t.add_column("Runs", justify="right")
+    t.add_column("Avg/Conn", justify="right")
+    t.add_column("Failures", justify="right")
+    for m in all_metrics:
+        t.add_row(
+            str(m.concurrency),
+            str(m.runs),
+            f"{m.conn_avg_ms:.0f} ms",
+            str(m.conn_failures),
+        )
+    console.print(t)
+    console.print()
+
+    # Query latency summary with ranges
+    console.rule("Query Latency Summary (mean [min-max] across runs)")
+    t = Table()
+    t.add_column("Concurrency", justify="right")
+    t.add_column("P50 (ms)", justify="right")
+    t.add_column("P99 (ms)", justify="right")
+    t.add_column("Mean", justify="right")
+    t.add_column("Stddev", justify="right")
+    t.add_column("QPS", justify="right")
+    t.add_column("Errors", justify="right")
+    for m in all_metrics:
+        t.add_row(
+            str(m.concurrency),
+            f"{m.p50_mean:.1f} [{m.p50_min:.1f}-{m.p50_max:.1f}]",
+            f"{m.p99_mean:.1f} [{m.p99_min:.1f}-{m.p99_max:.1f}]",
+            f"{m.mean_mean:.1f}",
+            f"{m.stddev_mean:.1f}",
+            f"{m.qps_mean:,.0f} [{m.qps_min:,.0f}-{m.qps_max:,.0f}]",
+            str(m.errors_total),
+        )
+    console.print(t)
+    console.print()
+
+    # Histogram from last run of highest concurrency
+    if all_metrics:
+        highest = all_metrics[-1]
+        if highest.per_run:
+            last_run = highest.per_run[-1]
+            console.rule(f"Latency Distribution ({highest.concurrency} connections, last run)")
+            hist = latency_histogram(last_run.query_results)
+            if hist:
+                max_pct = max(h[2] for h in hist) if hist else 1
+                for label, count, pct in hist:
+                    if count == 0:
+                        continue
+                    bar_len = int((pct / max_pct) * 30) if max_pct > 0 else 0
+                    bar = "\u2588" * bar_len + "\u2591" * (30 - bar_len)
+                    console.print(f"  {label:>10s}  {bar}  {pct:4.1f}%  ({count})")
+            console.print()
+
+
 # --- Plain text report ---
-def print_plain_report(all_metrics, warmup_time, levels):
+def print_plain_report(all_metrics, warmup_time, levels, endpoint_config=None):
     """Print a plain text report (no rich dependency)."""
+    is_aggregated = all_metrics and isinstance(all_metrics[0], AggregatedMetrics)
+
     print("=" * 60)
     print("  Lakebase Autoscale Benchmark Report")
     print(f"  Endpoint: {PROJECT_NAME} / {BRANCH}")
+    if endpoint_config:
+        print(f"  PG Version: {endpoint_config.pg_version}  |  CU Range: {endpoint_config.min_cu}-{endpoint_config.max_cu}  |  State: {endpoint_config.endpoint_state}")
     scale_note = " (scale-from-zero detected)" if warmup_time > 2.0 else ""
     print(f"  Warm-up:  {warmup_time:.1f}s{scale_note}")
     print("=" * 60)
 
+    if is_aggregated:
+        _print_plain_aggregated(all_metrics)
+    else:
+        _print_plain_single(all_metrics)
+
+
+def _print_plain_single(all_metrics):
+    """Plain text report for single-run results."""
     print("\n-- Connection Creation --")
     print(f"  {'Concurrency':>12s}  {'Total Time':>10s}  {'Avg/Conn':>10s}  {'Failures':>8s}")
     for m in all_metrics:
         print(f"  {m.concurrency:>12d}  {m.conn_total_time_s:>9.1f}s  {m.conn_avg_ms:>8.0f}ms  {m.conn_failures:>8d}")
 
     print("\n-- Query Latency Summary --")
-    print(f"  {'Concurrency':>12s}  {'P50(ms)':>8s}  {'P99(ms)':>8s}  {'Mean':>8s}  {'QPS':>8s}  {'Errors':>6s}")
+    print(f"  {'Concurrency':>12s}  {'P50(ms)':>8s}  {'P99(ms)':>8s}  {'Mean':>8s}  {'Stddev':>8s}  {'QPS':>8s}  {'Errors':>6s}")
     for m in all_metrics:
-        print(f"  {m.concurrency:>12d}  {m.p50_ms:>8.1f}  {m.p99_ms:>8.1f}  {m.mean_ms:>8.1f}  {m.qps:>8.0f}  {m.errors:>6d}")
+        print(f"  {m.concurrency:>12d}  {m.p50_ms:>8.1f}  {m.p99_ms:>8.1f}  {m.mean_ms:>8.1f}  {m.stddev_ms:>8.1f}  {m.qps:>8.0f}  {m.errors:>6d}")
 
     print("\n-- Latency by Query Type --")
     header = f"  {'Query':<22s}  {'Cat':<8s}"
@@ -575,14 +787,11 @@ def print_plain_report(all_metrics, warmup_time, levels):
             if qn not in all_qnames:
                 all_qnames.append(qn)
     for qn in all_qnames:
-        row = f"  {qn:<22s}"
+        row = f"  {qn:<22s}  "
         cat = "?"
         for m in all_metrics:
             pq = m.per_query.get(qn, {})
             cat = pq.get("category", cat)
-            p50 = pq.get("p50", 0)
-            p99 = pq.get("p99", 0)
-            row += f"  {p50:>5.0f}/{p99:<5.0f}       "
         row = f"  {qn:<22s}  {cat:<8s}" + "".join(
             f"  {m.per_query.get(qn, {}).get('p50', 0):>5.0f}/{m.per_query.get(qn, {}).get('p99', 0):<5.0f}       "
             for m in all_metrics
@@ -606,45 +815,112 @@ def print_plain_report(all_metrics, warmup_time, levels):
     print()
 
 
+def _print_plain_aggregated(all_metrics):
+    """Plain text report for multi-run aggregated results."""
+    print("\n-- Connection Creation (aggregated) --")
+    print(f"  {'Concurrency':>12s}  {'Runs':>5s}  {'Avg/Conn':>10s}  {'Failures':>8s}")
+    for m in all_metrics:
+        print(f"  {m.concurrency:>12d}  {m.runs:>5d}  {m.conn_avg_ms:>8.0f}ms  {m.conn_failures:>8d}")
+
+    print("\n-- Query Latency Summary (mean [min-max] across runs) --")
+    print(f"  {'Concurrency':>12s}  {'P50(ms)':>20s}  {'P99(ms)':>20s}  {'Mean':>8s}  {'Stddev':>8s}  {'QPS':>25s}  {'Errors':>6s}")
+    for m in all_metrics:
+        p50_str = f"{m.p50_mean:.1f} [{m.p50_min:.1f}-{m.p50_max:.1f}]"
+        p99_str = f"{m.p99_mean:.1f} [{m.p99_min:.1f}-{m.p99_max:.1f}]"
+        qps_str = f"{m.qps_mean:.0f} [{m.qps_min:.0f}-{m.qps_max:.0f}]"
+        print(f"  {m.concurrency:>12d}  {p50_str:>20s}  {p99_str:>20s}  {m.mean_mean:>8.1f}  {m.stddev_mean:>8.1f}  {qps_str:>25s}  {m.errors_total:>6d}")
+
+    print()
+
+
 # --- JSON output ---
-def json_report(all_metrics, warmup_time):
+def json_report(all_metrics, warmup_time, endpoint_config=None, iterations=20, runs=1, warmup_queries=0):
     """Return a JSON-serializable dict of the full report."""
+    is_aggregated = all_metrics and isinstance(all_metrics[0], AggregatedMetrics)
+
     report = {
         "endpoint": PROJECT_NAME,
         "branch": BRANCH,
         "warmup_time_s": round(warmup_time, 2),
-        "levels": [],
+        "metadata": {
+            "timestamp": datetime.now().isoformat(),
+            "hostname": socket.gethostname(),
+            "iterations": iterations,
+            "runs": runs,
+            "warmup_queries": warmup_queries,
+        },
     }
-    for m in all_metrics:
-        level = {
-            "concurrency": m.concurrency,
-            "connection": {
-                "total_time_s": round(m.conn_total_time_s, 2),
-                "avg_ms": round(m.conn_avg_ms, 1),
-                "failures": m.conn_failures,
-            },
-            "query_latency": {
-                "p50_ms": round(m.p50_ms, 1),
-                "p99_ms": round(m.p99_ms, 1),
-                "mean_ms": round(m.mean_ms, 1),
-                "min_ms": round(m.min_ms, 1),
-                "max_ms": round(m.max_ms, 1),
-                "qps": round(m.qps, 1),
-                "total_queries": m.total_queries,
-                "errors": m.errors,
-            },
-            "per_query": {
-                qn: {
-                    "category": v["category"],
-                    "p50_ms": round(v["p50"], 1),
-                    "p99_ms": round(v["p99"], 1),
-                    "count": v["count"],
-                }
-                for qn, v in m.per_query.items()
-            },
+
+    if endpoint_config:
+        report["endpoint_config"] = {
+            "project": endpoint_config.project,
+            "branch": endpoint_config.branch,
+            "pg_version": endpoint_config.pg_version,
+            "min_cu": endpoint_config.min_cu,
+            "max_cu": endpoint_config.max_cu,
+            "scale_to_zero": endpoint_config.scale_to_zero,
+            "endpoint_state": endpoint_config.endpoint_state,
         }
-        report["levels"].append(level)
+
+    report["levels"] = []
+
+    if is_aggregated:
+        for m in all_metrics:
+            level = {
+                "concurrency": m.concurrency,
+                "runs": m.runs,
+                "aggregated": {
+                    "p50": {"mean": round(m.p50_mean, 1), "min": round(m.p50_min, 1), "max": round(m.p50_max, 1)},
+                    "p99": {"mean": round(m.p99_mean, 1), "min": round(m.p99_min, 1), "max": round(m.p99_max, 1)},
+                    "qps": {"mean": round(m.qps_mean, 1), "min": round(m.qps_min, 1), "max": round(m.qps_max, 1)},
+                    "mean_ms": round(m.mean_mean, 1),
+                    "stddev_mean": round(m.stddev_mean, 1),
+                    "errors_total": m.errors_total,
+                    "conn_avg_ms": round(m.conn_avg_ms, 1),
+                    "conn_failures": m.conn_failures,
+                },
+                "per_run": [],
+            }
+            for rm in m.per_run:
+                level["per_run"].append(_level_metrics_to_dict(rm))
+            report["levels"].append(level)
+    else:
+        for m in all_metrics:
+            report["levels"].append(_level_metrics_to_dict(m))
+
     return report
+
+
+def _level_metrics_to_dict(m):
+    """Convert a LevelMetrics to a JSON-serializable dict."""
+    return {
+        "concurrency": m.concurrency,
+        "connection": {
+            "total_time_s": round(m.conn_total_time_s, 2),
+            "avg_ms": round(m.conn_avg_ms, 1),
+            "failures": m.conn_failures,
+        },
+        "query_latency": {
+            "p50_ms": round(m.p50_ms, 1),
+            "p99_ms": round(m.p99_ms, 1),
+            "mean_ms": round(m.mean_ms, 1),
+            "min_ms": round(m.min_ms, 1),
+            "max_ms": round(m.max_ms, 1),
+            "stddev_ms": round(m.stddev_ms, 1),
+            "qps": round(m.qps, 1),
+            "total_queries": m.total_queries,
+            "errors": m.errors,
+        },
+        "per_query": {
+            qn: {
+                "category": v["category"],
+                "p50_ms": round(v["p50"], 1),
+                "p99_ms": round(v["p99"], 1),
+                "count": v["count"],
+            }
+            for qn, v in m.per_query.items()
+        },
+    }
 
 
 # --- Main ---
@@ -657,6 +933,18 @@ def main():
     parser.add_argument(
         "--iterations", type=int, default=20,
         help="Queries per worker per level (default: 20)",
+    )
+    parser.add_argument(
+        "--runs", type=int, default=1,
+        help="Number of benchmark runs per level for statistical rigor (default: 1)",
+    )
+    parser.add_argument(
+        "--warmup-queries", type=int, default=2,
+        help="Exclude first N queries per worker from stats (default: 2)",
+    )
+    parser.add_argument(
+        "--save-baseline", action="store_true",
+        help="Save JSON report to baselines/ directory",
     )
     parser.add_argument(
         "--no-rich", action="store_true",
@@ -672,67 +960,106 @@ def main():
     )
     args = parser.parse_args()
 
+    # Validate
+    if args.warmup_queries >= args.iterations:
+        print(f"ERROR: --warmup-queries ({args.warmup_queries}) must be less than --iterations ({args.iterations})")
+        return 1
+
     levels = [int(x.strip()) for x in args.levels.split(",")]
     use_rich = _USE_RICH and not args.no_rich and not args.json_output
 
     print(f"Lakebase Autoscale Benchmark")
     print(f"  Levels: {levels}")
     print(f"  Iterations per worker: {args.iterations}")
+    print(f"  Warmup queries per worker: {args.warmup_queries}")
+    if args.runs > 1:
+        print(f"  Runs per level: {args.runs}")
     print()
 
     # Setup
-    conn_params, queries, warmup_time = setup()
+    conn_params, queries, warmup_time, endpoint_config = setup()
     print()
 
     all_metrics = []
 
     for level in levels:
-        print(f"--- Benchmarking {level} connections ---")
+        if args.runs > 1:
+            print(f"=== Benchmarking {level} connections ({args.runs} runs) ===")
+        else:
+            print(f"--- Benchmarking {level} connections ---")
 
-        # Create connections
-        print(f"  Creating {level} connections...")
-        connections, conn_results, conn_time = create_connections(conn_params, level)
-        effective = len(connections)
-        failures = level - effective
-        print(f"  Created {effective}/{level} connections in {conn_time:.1f}s ({failures} failures)")
+        run_metrics_list = []
 
-        fail_pct = (failures / level) * 100 if level else 0
-        if fail_pct > args.max_fail_pct:
-            print(f"  SKIPPING: {fail_pct:.0f}% connection failures exceeds --max-fail-pct {args.max_fail_pct:.0f}%")
+        for run_idx in range(args.runs):
+            if args.runs > 1:
+                print(f"\n  -- Run {run_idx + 1}/{args.runs} --")
+
+            # Create connections
+            print(f"  Creating {level} connections...")
+            connections, conn_results, conn_time = create_connections(conn_params, level)
+            effective = len(connections)
+            failures = level - effective
+            print(f"  Created {effective}/{level} connections in {conn_time:.1f}s ({failures} failures)")
+
+            fail_pct = (failures / level) * 100 if level else 0
+            if fail_pct > args.max_fail_pct:
+                print(f"  SKIPPING: {fail_pct:.0f}% connection failures exceeds --max-fail-pct {args.max_fail_pct:.0f}%")
+                close_connections(connections)
+                time.sleep(2)
+                continue
+
+            if not connections:
+                print(f"  SKIPPING: no connections established")
+                time.sleep(2)
+                continue
+
+            # Warm caches: run each query once on the first connection
+            print(f"  Warming query caches...")
+            for q in queries:
+                try:
+                    with connections[0].cursor() as cur:
+                        cur.execute(q["sql"])
+                        cur.fetchall()
+                except Exception as e:
+                    print(f"    WARNING: {q['name']} failed: {e}")
+
+            # Run benchmark
+            effective_measured = effective * (args.iterations - args.warmup_queries)
+            total_queries = effective * args.iterations
+            print(f"  Running {total_queries} queries across {effective} workers ({args.warmup_queries} warmup excluded per worker)...")
+            query_results = run_benchmark_level(connections, queries, args.iterations, args.warmup_queries)
+
+            # Compute metrics
+            metrics = compute_metrics(level, conn_results, conn_time, query_results)
+            run_metrics_list.append(metrics)
+
+            print(f"  P50={metrics.p50_ms:.1f}ms  P99={metrics.p99_ms:.1f}ms  "
+                  f"QPS={metrics.qps:,.0f}  Stddev={metrics.stddev_ms:.1f}ms  Errors={metrics.errors}")
+
+            # Cleanup
             close_connections(connections)
+            if run_idx < args.runs - 1:
+                print(f"  Connections closed. Settling 2s...")
+                time.sleep(2)
+            else:
+                print(f"  Connections closed.")
+
+        if not run_metrics_list:
+            print(f"  No successful runs for {level} connections.")
             time.sleep(2)
+            print()
             continue
 
-        if not connections:
-            print(f"  SKIPPING: no connections established")
-            time.sleep(2)
-            continue
+        if args.runs > 1:
+            aggregated = aggregate_runs(run_metrics_list)
+            all_metrics.append(aggregated)
+            print(f"\n  Aggregated: P50={aggregated.p50_mean:.1f}ms [{aggregated.p50_min:.1f}-{aggregated.p50_max:.1f}]  "
+                  f"P99={aggregated.p99_mean:.1f}ms [{aggregated.p99_min:.1f}-{aggregated.p99_max:.1f}]  "
+                  f"QPS={aggregated.qps_mean:,.0f}")
+        else:
+            all_metrics.append(run_metrics_list[0])
 
-        # Warm caches: run each query once on the first connection
-        print(f"  Warming query caches...")
-        for q in queries:
-            try:
-                with connections[0].cursor() as cur:
-                    cur.execute(q["sql"])
-                    cur.fetchall()
-            except Exception as e:
-                print(f"    WARNING: {q['name']} failed: {e}")
-
-        # Run benchmark
-        total_queries = effective * args.iterations
-        print(f"  Running {total_queries} queries across {effective} workers...")
-        query_results = run_benchmark_level(connections, queries, args.iterations)
-
-        # Compute metrics
-        metrics = compute_metrics(level, conn_results, conn_time, query_results)
-        all_metrics.append(metrics)
-
-        print(f"  P50={metrics.p50_ms:.1f}ms  P99={metrics.p99_ms:.1f}ms  "
-              f"QPS={metrics.qps:,.0f}  Errors={metrics.errors}")
-
-        # Cleanup
-        close_connections(connections)
-        print(f"  Connections closed. Settling 2s...")
+        print(f"  Settling 2s...")
         time.sleep(2)
         print()
 
@@ -741,12 +1068,22 @@ def main():
         return 1
 
     # Report
+    report_dict = json_report(
+        all_metrics, warmup_time, endpoint_config,
+        iterations=args.iterations, runs=args.runs, warmup_queries=args.warmup_queries,
+    )
+
     if args.json_output:
-        print(json.dumps(json_report(all_metrics, warmup_time), indent=2))
+        print(json.dumps(report_dict, indent=2))
     elif use_rich:
-        print_rich_report(all_metrics, warmup_time, levels)
+        print_rich_report(all_metrics, warmup_time, levels, endpoint_config)
     else:
-        print_plain_report(all_metrics, warmup_time, levels)
+        print_plain_report(all_metrics, warmup_time, levels, endpoint_config)
+
+    # Save baseline
+    if args.save_baseline:
+        filepath = save_baseline(report_dict)
+        print(f"Baseline saved to: {filepath}")
 
     return 0
 

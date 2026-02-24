@@ -34,15 +34,47 @@ print(test_project_exists())
 ## Quick Start
 
 ```bash
+# Seed larger test data (1K customers + 10K orders)
+DATABRICKS_CONFIG_PROFILE=test-harness python3 scripts/seed_lakebase.py
+
 # Smoke test (5 connections, verifies everything works)
 DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --levels 5
 
-# Full benchmark (50, 100, 200 concurrent connections)
-DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py
+# Full benchmark with baseline save
+DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --save-baseline
+
+# Multi-run for statistical rigor
+DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --levels 50,100,150 --runs 3 --save-baseline
 
 # Find the connection ceiling
 DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --levels 50,100,150,200 --max-fail-pct 30
 ```
+
+## Seed Script
+
+The `scripts/seed_lakebase.py` script populates `customers` and `orders` tables with realistic test data. It runs locally (no Spark) using the same REST API connection pattern as the benchmark.
+
+```bash
+# Default: 1K customers + 10K orders
+DATABRICKS_CONFIG_PROFILE=test-harness python3 scripts/seed_lakebase.py
+
+# 5x scale: 5K customers + 50K orders
+DATABRICKS_CONFIG_PROFILE=test-harness python3 scripts/seed_lakebase.py --scale 5
+
+# 10x scale with larger batches
+DATABRICKS_CONFIG_PROFILE=test-harness python3 scripts/seed_lakebase.py --scale 10 --batch-size 1000
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--scale` | `1` | Scale factor: 1 = 1K customers + 10K orders |
+| `--batch-size` | `500` | Rows per INSERT batch |
+
+The script is idempotent: it TRUNCATEs both tables before inserting. Schema is created automatically (`CREATE TABLE IF NOT EXISTS`) for fresh endpoints.
+
+Data characteristics:
+- **Customers**: realistic names from 50 first/last name lists, email, segment (Consumer 60% / Corporate 30% / Enterprise 10%), 5 regions, created_at spread over 180 days
+- **Orders**: random customer_id, product names from adjective+noun lists, quantity 1-10, total $5-$2500, status (completed 70% / processing 10% / shipped 10% / cancelled 7% / returned 3%)
 
 ## CLI Reference
 
@@ -50,6 +82,9 @@ DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --lev
 |------|---------|-------------|
 | `--levels` | `50,100,200` | Comma-separated concurrency levels to test |
 | `--iterations` | `20` | Queries each worker executes per level |
+| `--runs` | `1` | Number of benchmark runs per level (for statistical rigor) |
+| `--warmup-queries` | `2` | Exclude first N queries per worker from stats |
+| `--save-baseline` | off | Save JSON report to `baselines/` directory with timestamp |
 | `--max-fail-pct` | `10` | Max % of connection failures before skipping a level |
 | `--no-rich` | off | Force plain text output (skip `rich` tables) |
 | `--json` | off | JSON output to stdout for programmatic consumption |
@@ -58,10 +93,11 @@ DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --lev
 
 ### Phases
 
-1. **Setup** — Authenticates via Databricks SDK REST API, resolves DNS with `dig` fallback (macOS workaround), discovers table column names via `information_schema.columns`
+1. **Setup** — Authenticates via Databricks SDK REST API, fetches endpoint CU config and PG version, resolves DNS with `dig` fallback (macOS workaround), discovers table column names via `information_schema.columns`
 2. **Warm-up** — Opens a single connection to wake scale-to-zero endpoints, runs each query once to warm Postgres caches
-3. **Benchmark** (per level) — Pre-creates N connections in parallel (capped at 50 concurrent creates), then each worker runs `--iterations` queries round-robin across 5 query types, collecting per-query latency via `time.perf_counter()`
-4. **Report** — Aggregates metrics and renders rich terminal tables, plain text, or JSON
+3. **Benchmark** (per level, per run) — Pre-creates N connections in parallel (capped at 50 concurrent creates), then each worker runs `--iterations` queries round-robin across 5 query types (first `--warmup-queries` excluded from stats), collecting per-query latency via `time.perf_counter()`
+4. **Aggregation** — When `--runs > 1`, computes mean/min/max across runs for P50, P99, QPS, plus stddev
+5. **Report** — Renders rich terminal tables, plain text, or JSON; optionally saves to `baselines/`
 
 ### Connection Model
 
@@ -86,9 +122,40 @@ DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --lev
 
 | Scope | Metrics |
 |-------|---------|
-| Per query execution | latency_ms, success/failure, query_name, category, worker_id, timestamp |
-| Per concurrency level | P50, P99, mean, min, max, QPS, error count, connection creation time |
+| Per query execution | latency_ms, success/failure, query_name, category, worker_id, timestamp, is_warmup |
+| Per concurrency level | P50, P99, mean, min, max, stddev, QPS, error count, connection creation time |
 | Per query type | P50/P99 at each concurrency level |
+| Aggregated (multi-run) | P50/P99/QPS as mean/min/max across runs, stddev_mean |
+| Endpoint config | PG version, CU range (min/max), scale-to-zero, endpoint state |
+
+### Warmup Query Exclusion
+
+The first `--warmup-queries` (default 2) iterations per worker are tagged as warmup and excluded from all statistics. This removes cold-cache effects from the measured results without requiring a separate warmup phase.
+
+### Multi-Run Mode
+
+When `--runs > 1`, the benchmark repeats the full measurement N times per concurrency level:
+- Each run creates fresh connections, executes all iterations, computes metrics
+- Results are aggregated showing mean and [min-max] ranges for key metrics
+- JSON output includes both `aggregated` summary and `per_run` detail
+- Useful for establishing confidence intervals and detecting flaky results
+
+### Endpoint Configuration Capture
+
+The benchmark captures and reports the Lakebase endpoint configuration:
+- **PG version**: from `GET /api/2.0/postgres/projects/{PROJECT}`
+- **CU range**: min/max from endpoint spec `autoscaling_limit_min_cu` / `autoscaling_limit_max_cu`
+- **Scale-to-zero**: detected from min_cu == 0
+- **Endpoint state**: current state (e.g., `RUNNING`, `SCALING`)
+
+This enables comparing baselines across different CU configurations.
+
+### Baseline Persistence
+
+With `--save-baseline`, the JSON report is saved to `baselines/baseline_YYYYMMDD_HHMMSS.json`. Each baseline includes:
+- Full `endpoint_config` (CU range, PG version, state)
+- `metadata` (timestamp, hostname, iterations, runs, warmup_queries)
+- All level metrics (single-run or aggregated)
 
 ### Error Handling
 
@@ -98,6 +165,7 @@ DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --lev
 | Connection failures | Logged; level skipped if failures exceed `--max-fail-pct` |
 | Query failures | Recorded as failed result, benchmark continues |
 | Token expiry | Stops with clear message (unlikely within 15-min window) |
+| warmup-queries >= iterations | Fatal exit with validation error |
 
 ## Baseline Results (Feb 2026)
 
@@ -152,6 +220,7 @@ Tables: `customers` (~10 rows), `orders` (~25 rows) — small seeded data
 - Query errors: 0
 - P50 < 100ms for small datasets
 - QPS increases with concurrency (linear or sub-linear)
+- Stddev < mean (low variance)
 
 ### Signs of Saturation
 
@@ -159,24 +228,28 @@ Tables: `customers` (~10 rows), `orders` (~25 rows) — small seeded data
 - QPS plateaus or decreases as concurrency increases
 - Connection failures > 0 — hitting the connection limit
 - Query errors increasing — connections dropping under load
+- High stddev across multi-run — inconsistent performance
 
 ### Comparing Across Configurations
 
-Run with `--json` and diff the output:
+Use `--save-baseline` and compare JSON files:
 
 ```bash
 # Before change
-python3 tests/benchmark_lakebase.py --json > before.json
+python3 tests/benchmark_lakebase.py --save-baseline --runs 3
 
 # After CU resize, region change, etc.
-python3 tests/benchmark_lakebase.py --json > after.json
+python3 tests/benchmark_lakebase.py --save-baseline --runs 3
 
-# Compare
+# Compare the two most recent baselines
 jq -s '.[0].levels[] as $b | .[1].levels[] as $a |
   select($b.concurrency == $a.concurrency) |
   {concurrency: $b.concurrency,
+   before_cu: .[0].endpoint_config.max_cu,
+   after_cu: .[1].endpoint_config.max_cu,
    p50_delta: ($a.query_latency.p50_ms - $b.query_latency.p50_ms),
-   qps_delta: ($a.query_latency.qps - $b.query_latency.qps)}' before.json after.json
+   qps_delta: ($a.query_latency.qps - $b.query_latency.qps)}' \
+  baselines/baseline_before.json baselines/baseline_after.json
 ```
 
 ## Customization
@@ -187,11 +260,17 @@ The benchmark auto-discovers columns from `customers` and `orders` tables. To te
 
 ### Testing with Larger Data
 
-The seeded tables are small (~10-25 rows). For more realistic benchmarks:
+Use the seed script to scale up:
 
-1. Insert more data into `customers` and `orders`
-2. The same benchmark script works unchanged — queries adapt automatically
-3. Expect higher absolute latencies but the scaling curve shape should be similar
+```bash
+# 10x: 10K customers + 100K orders
+DATABRICKS_CONFIG_PROFILE=test-harness python3 scripts/seed_lakebase.py --scale 10
+
+# Then benchmark — same script, queries adapt automatically
+DATABRICKS_CONFIG_PROFILE=test-harness python3 tests/benchmark_lakebase.py --runs 3 --save-baseline
+```
+
+Expect higher absolute latencies with larger data, but the scaling curve shape should be similar.
 
 ### Testing Write Workloads
 
@@ -226,6 +305,7 @@ python3 tests/benchmark_lakebase.py --levels 140,150,160,170
 
 ### Inconsistent Results Between Runs
 
+- Use `--runs 3` for statistical rigor (shows min/max ranges)
 - Ensure no other workloads are running on the endpoint
 - Run smoke test first (`--levels 5`) to warm caches
 - Use `--iterations 50` for more samples per worker (reduces variance)
@@ -235,7 +315,9 @@ python3 tests/benchmark_lakebase.py --levels 140,150,160,170
 
 | File | Purpose |
 |------|---------|
-| `tests/benchmark_lakebase.py` | Benchmark script (standalone, ~400 lines) |
+| `tests/benchmark_lakebase.py` | Benchmark script (standalone, ~750 lines) |
+| `scripts/seed_lakebase.py` | Seed script for populating test tables at scale |
+| `baselines/` | Persisted JSON baseline reports |
 | `tests/test_lakebase.py` | Functional validation tests (connectivity, CRUD, token refresh) |
 | `app/backend/main.py` | App connection pattern with host caching |
 | `docs/testing_skill.md` | Full test suite runbook including this benchmark |
