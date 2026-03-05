@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+node_modules/
+npm-debug.log*
+.idea/
+.vscode/
+.DS_Store
+.databricks/

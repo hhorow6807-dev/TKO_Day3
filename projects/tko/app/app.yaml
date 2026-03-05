@@ -1,0 +1,20 @@
+command:
+  - "python"
+  - "-m"
+  - "uvicorn"
+  - "app:app"
+  - "--host"
+  - "0.0.0.0"
+  - "--port"
+  - "8000"
+
+resources:
+  - name: lakebase-pat
+    secret:
+      scope: tko-app
+      key: lakebase-pat
+      permission: READ
+
+env:
+  - name: LAKEBASE_PAT
+    valueFrom: lakebase-pat

@@ -1,0 +1,259 @@
+/* ============================================================
+   TKO Live Fraud Queue — App Styles
+   ============================================================ */
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: #0f1117;
+  color: #e2e8f0;
+  min-height: 100vh;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+/* ---- Header ---- */
+.app-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 24px;
+  background: #1a1d27;
+  border-bottom: 1px solid #2d3148;
+}
+
+.header-left h1 {
+  font-size: 1.4rem;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.5px;
+}
+
+.subtitle {
+  font-size: 0.8rem;
+  color: #7c85a2;
+  margin-top: 2px;
+  display: block;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.refresh-info {
+  font-size: 0.75rem;
+  color: #7c85a2;
+}
+
+/* ---- KPI bar ---- */
+.kpi-bar {
+  display: flex;
+  gap: 12px;
+  padding: 16px 24px;
+  background: #14162b;
+  border-bottom: 1px solid #2d3148;
+  flex-wrap: wrap;
+}
+
+.kpi-bar.loading {
+  color: #7c85a2;
+  font-size: 0.875rem;
+}
+
+.kpi {
+  flex: 1;
+  min-width: 100px;
+  background: #1e2235;
+  border-radius: 8px;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid #2d3148;
+}
+
+.kpi-value {
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.kpi-label {
+  font-size: 0.7rem;
+  color: #7c85a2;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.kpi-pending .kpi-value { color: #f59e0b; }
+.kpi-red .kpi-value     { color: #ef4444; }
+.kpi-yellow .kpi-value  { color: #f59e0b; }
+.kpi-score .kpi-value   { color: #a78bfa; }
+.kpi-fraud .kpi-value   { color: #ef4444; }
+.kpi-cleared .kpi-value { color: #22c55e; }
+
+/* ---- Error banner ---- */
+.error-banner {
+  background: #3b0d0d;
+  border: 1px solid #7f1d1d;
+  color: #fca5a5;
+  padding: 10px 24px;
+  font-size: 0.875rem;
+}
+
+/* ---- Queue ---- */
+.queue-container {
+  flex: 1;
+  padding: 16px 24px;
+  overflow-x: auto;
+}
+
+.empty-state {
+  text-align: center;
+  padding: 80px 0;
+  color: #4b5563;
+}
+
+.empty-state p {
+  font-size: 1.1rem;
+}
+
+.queue-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.queue-table thead tr {
+  background: #1e2235;
+  color: #7c85a2;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-size: 0.7rem;
+}
+
+.queue-table th {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid #2d3148;
+  white-space: nowrap;
+}
+
+.tx-row td {
+  padding: 10px 12px;
+  border-bottom: 1px solid #1e2235;
+  vertical-align: top;
+}
+
+.row-red {
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.row-red:hover {
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.row-yellow {
+  background: rgba(245, 158, 11, 0.04);
+}
+
+.row-yellow:hover {
+  background: rgba(245, 158, 11, 0.09);
+}
+
+/* ---- Badges ---- */
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-size: 0.7rem;
+  letter-spacing: 0.5px;
+}
+
+.badge-red {
+  background: rgba(239, 68, 68, 0.2);
+  color: #ef4444;
+  border: 1px solid #ef444455;
+}
+
+.badge-yellow {
+  background: rgba(245, 158, 11, 0.2);
+  color: #f59e0b;
+  border: 1px solid #f59e0b55;
+}
+
+/* ---- Column sizing ---- */
+.col-label    { width: 70px; }
+.col-score    { width: 60px; font-family: monospace; }
+.col-action   { width: 80px; }
+.col-txid     { width: 90px; font-family: monospace; color: #7c85a2; }
+.col-user     { width: 90px; font-family: monospace; color: #7c85a2; }
+.col-time     { width: 80px; color: #7c85a2; }
+.col-explanation { max-width: 380px; color: #cbd5e1; line-height: 1.4; }
+.col-actions  { width: 180px; }
+
+/* ---- Buttons ---- */
+.btn {
+  display: inline-block;
+  padding: 6px 12px;
+  border-radius: 5px;
+  border: none;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-fraud {
+  background: #7f1d1d;
+  color: #fca5a5;
+  margin-right: 6px;
+}
+
+.btn-fraud:hover:not(:disabled) {
+  background: #991b1b;
+}
+
+.btn-clear {
+  background: #14532d;
+  color: #86efac;
+}
+
+.btn-clear:hover:not(:disabled) {
+  background: #166534;
+}
+
+.btn-refresh {
+  background: #1e2235;
+  color: #a5b4fc;
+  border: 1px solid #2d3148;
+  padding: 6px 14px;
+  border-radius: 5px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.btn-refresh:hover {
+  background: #2d3148;
+}

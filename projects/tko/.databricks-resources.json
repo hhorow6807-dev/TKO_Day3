@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "resources": [
+    {
+      "type": "pipeline",
+      "name": "tko-fraud-bronze-to-silver",
+      "id": "ec883eaa-f188-4a31-92bc-c913dab4457d",
+      "created_at": "2026-03-05T18:01:04.860845+00:00",
+      "updated_at": "2026-03-05T18:01:40.056069+00:00"
+    },
+    {
+      "type": "genie_space",
+      "name": "TKO Fraud Investigation",
+      "id": "01f118bf83ef1ab6abc1da21f1bb1554",
+      "created_at": "2026-03-05T18:17:05.998825+00:00",
+      "updated_at": "2026-03-05T18:17:05.998825+00:00"
+    }
+  ]
+}
