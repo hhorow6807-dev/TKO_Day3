@@ -1,0 +1,179 @@
+bundle:
+  name: test-harness
+
+variables:
+  catalog:
+    default: test_harness_catalog
+  warehouse_id:
+    description: "SQL Warehouse ID for queries and dashboards"
+  silver_schema:
+    description: "Schema where silver tables live (dev mode adds prefix)"
+    default: silver
+  lakebase_host:
+    description: "Lakebase database host"
+    default: ""
+  lakebase_db_name:
+    description: "Lakebase database name"
+    default: ""
+
+resources:
+  # --- Schemas ---
+  schemas:
+    bronze:
+      catalog_name: ${var.catalog}
+      name: bronze
+    silver:
+      catalog_name: ${var.catalog}
+      name: silver
+    gold:
+      catalog_name: ${var.catalog}
+      name: gold
+
+  # --- All Jobs ---
+  jobs:
+    # Data Generation
+    generate_data:
+      name: "[${bundle.target}] test-harness-data-gen"
+      tasks:
+        - task_key: generate
+          spark_python_task:
+            python_file: ./generate_data.py
+          environment_key: datagen_env
+      environments:
+        - environment_key: datagen_env
+          spec:
+            client: "4"
+            dependencies:
+              - "dbldatagen==0.4.0.post1"
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+      tags:
+        project: test-harness
+        phase: data-gen
+
+    # Test Runner
+    run_tests:
+      name: "[${bundle.target}] test-harness-validation"
+      tasks:
+        - task_key: validate_all
+          spark_python_task:
+            python_file: ./tests/run_all.py
+          environment_key: test_env
+      environments:
+        - environment_key: test_env
+          spec:
+            client: "4"
+            dependencies:
+              - "databricks-sdk>=0.40.0"
+              - "requests>=2.28.0"
+              - "psycopg[binary]>=3.1.0"
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: warehouse_id
+          default: ${var.warehouse_id}
+      tags:
+        project: test-harness
+        phase: validation
+
+    # Post-Data Resource Deployment
+    deploy_resources:
+      name: "[${bundle.target}] test-harness-deploy-resources"
+      tasks:
+        - task_key: deploy_genie
+          spark_python_task:
+            python_file: ./scripts/deploy_genie.py
+          environment_key: deploy_env
+        - task_key: deploy_dashboard
+          spark_python_task:
+            python_file: ./scripts/deploy_dashboard.py
+          environment_key: deploy_env
+          depends_on:
+            - task_key: deploy_genie
+        - task_key: deploy_agents
+          spark_python_task:
+            python_file: ./scripts/deploy_agents.py
+          environment_key: deploy_env
+          depends_on:
+            - task_key: deploy_genie
+      environments:
+        - environment_key: deploy_env
+          spec:
+            client: "4"
+            dependencies:
+              - "databricks-sdk>=0.40.0"
+      tags:
+        project: test-harness
+        phase: resource-deploy
+
+  # --- SDP Pipelines ---
+  pipelines:
+    bronze_to_silver:
+      name: "[${bundle.target}] test-harness-bronze-to-silver"
+      catalog: ${var.catalog}
+      target: silver
+      libraries:
+        - file:
+            path: ./pipeline/bronze_to_silver.sql
+      serverless: true
+      configuration:
+        source_catalog: ${var.catalog}
+        source_schema: bronze
+      continuous: false
+      development: false
+      photon: true
+      channel: current
+      permissions:
+        - level: CAN_VIEW
+          group_name: "users"
+
+    silver_to_gold:
+      name: "[${bundle.target}] test-harness-silver-to-gold"
+      catalog: ${var.catalog}
+      target: gold
+      libraries:
+        - file:
+            path: ./pipeline/silver_to_gold.sql
+      serverless: true
+      configuration:
+        silver_catalog: ${var.catalog}
+        silver_schema: ${var.silver_schema}
+      continuous: false
+      development: false
+      photon: true
+      channel: current
+      permissions:
+        - level: CAN_VIEW
+          group_name: "users"
+
+  # --- Databricks App ---
+  apps:
+    test_app:
+      name: test-harness-app-${bundle.target}
+      description: "E-Commerce Analytics App with Lakebase, FM API, and SQL Warehouse"
+      source_code_path: ./app
+      resources:
+        - name: sql-warehouse
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: CAN_USE
+        - name: serving-endpoint
+          serving_endpoint:
+            name: databricks-claude-sonnet-4-5
+            permission: CAN_QUERY
+
+targets:
+  dev:
+    default: true
+    mode: development
+    workspace:
+      profile: test-harness
+    variables:
+      warehouse_id: "3d9b7c44a220d269"
+      silver_schema: dev_howard_horowitz_silver
+
+  prod:
+    mode: production
+    variables:
+      catalog: test_harness_catalog
